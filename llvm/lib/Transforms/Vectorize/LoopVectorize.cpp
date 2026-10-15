@@ -5528,6 +5528,11 @@ DenseMap<const SCEV *, Value *> LoopVectorizationPlanner::executePlan(
   if (BestVPlan.hasEarlyExit())
     ++LoopsEarlyExitVectorized;
 
+  // Single-part loops only. Before replaceWideCanonicalIVWithWideIV, so that
+  // the wide canonical IV feeding the old mask need not be kept.
+  if (Opts.narrow_header_mask && BestVPlan.hasTailFolded())
+    RUN_VPLAN_PASS(VPlanTransforms::narrowHeaderMask, BestVPlan, BestVF, BestUF,
+                   TTI, Config.CostKind);
   RUN_VPLAN_PASS(VPlanTransforms::replaceWideCanonicalIVWithWideIV, BestVPlan,
                  *PSE.getSE(), TTI, Config.CostKind, BestVF, BestUF);
   if (TTI.hasMultiVectorLoadStore(

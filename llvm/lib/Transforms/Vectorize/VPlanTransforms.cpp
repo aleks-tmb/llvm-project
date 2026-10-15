@@ -6654,3 +6654,79 @@ bool VPlanTransforms::widenCompressingPatterns(VPlan &Plan,
 
   return true;
 }
+
+void VPlanTransforms::narrowHeaderMask(
+    VPlan &Plan, ElementCount VF, unsigned UF, const TargetTransformInfo &TTI,
+    TargetTransformInfo::TargetCostKind CostKind) {
+  // The header mask compares the wide canonical IV with the backedge-taken
+  // count, VF lanes as wide as the trip count. Rebuild it as an active lane
+  // mask over the lanes left, min(TC - IV, VF), counted in a byte. Only for a
+  // single part, and for an unknown trip count: optimizeForVFAndUF already
+  // narrows the IV of a known one.
+  VPValue *TC = Plan.getTripCount();
+  const APInt *KnownTC;
+  if (UF > 1 || match(TC, m_APInt(KnownTC)) || VF.isScalar() ||
+      VF.isScalable() || !isUInt<8>(VF.getFixedValue()))
+    return;
+  VPRegionBlock *LoopRegion = Plan.getVectorLoopRegion();
+  VPValue *CanIV = LoopRegion->getCanonicalIV();
+  // The header mask, as materializeHeaderMaskAndLastActiveLane builds it:
+  // the wide canonical IV compared with the broadcast backedge-taken count.
+  auto *WideCanIV = findSingleUser<VPWidenCanonicalIVRecipe>(CanIV);
+  if (!WideCanIV)
+    return;
+  auto *Mask = findSingleUser<VPInstruction>(
+      WideCanIV, m_SpecificICmp(CmpInst::ICMP_ULE, m_Specific(WideCanIV),
+                                m_Broadcast(m_Sub(m_Specific(TC), m_One()))));
+  if (!Mask)
+    return;
+
+  // Only if the target finds it cheaper.
+  LLVMContext &Ctx = Plan.getContext();
+  Type *TCTy = TC->getScalarType();
+  Type *ByteTy = Type::getInt8Ty(Ctx);
+  auto *MaskTy = VectorType::get(Type::getInt1Ty(Ctx), VF);
+  auto *ByteVecTy = VectorType::get(ByteTy, VF);
+  auto *IVTy = VectorType::get(TCTy, VF);
+  // The lanes left are splat in the loop, whereas the backedge-taken count is
+  // splat once, in the preheader.
+  InstructionCost NarrowCost =
+      TTI.getShuffleCost(TargetTransformInfo::SK_Broadcast, ByteVecTy,
+                         ByteVecTy, CostKind) +
+      TTI.getIntrinsicInstrCost(
+          IntrinsicCostAttributes(Intrinsic::get_active_lane_mask, MaskTy,
+                                  {ByteTy, ByteTy}),
+          CostKind) +
+      TTI.getArithmeticInstrCost(Instruction::Sub, TCTy, CostKind) +
+      TTI.getIntrinsicInstrCost(
+          IntrinsicCostAttributes(Intrinsic::umin, TCTy, {TCTy, TCTy}),
+          CostKind) +
+      TTI.getCastInstrCost(Instruction::Trunc, ByteTy, TCTy,
+                           TargetTransformInfo::CastContextHint::None,
+                           CostKind);
+  InstructionCost WideCost = TTI.getCmpSelInstrCost(
+      Instruction::ICmp, IVTy, MaskTy, CmpInst::ICMP_ULE, CostKind);
+  // The wide canonical IV's step goes away with the compare only if nothing
+  // else uses it, and if replaceWideCanonicalIVWithWideIV would not have
+  // reused a canonical wide IV the loop already steps for free.
+  if (WideCanIV->getNumUsers() == 1 &&
+      none_of(LoopRegion->getEntryBasicBlock()->phis(), [](VPRecipeBase &Phi) {
+        return match(&Phi, m_CanonicalWidenIV());
+      }))
+    WideCost += TTI.getArithmeticInstrCost(Instruction::Add, IVTy, CostKind);
+  if (NarrowCost >= WideCost)
+    return;
+
+  DebugLoc DL = DebugLoc::getCompilerGenerated();
+  VPBuilder B(Mask);
+  VPValue *Left =
+      B.createScalarIntrinsic(Intrinsic::umin,
+                              {B.createSub(TC, CanIV, DL),
+                               Plan.getConstantInt(TCTy, VF.getFixedValue())},
+                              TCTy, DL);
+  Mask->replaceAllUsesWith(B.createNaryOp(
+      VPInstruction::ActiveLaneMask,
+      {Plan.getZero(ByteTy), B.createScalarZExtOrTrunc(Left, ByteTy, DL)}, DL,
+      "active.lane.mask"));
+  Mask->eraseFromParent();
+}

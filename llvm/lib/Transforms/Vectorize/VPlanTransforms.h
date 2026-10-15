@@ -515,6 +515,13 @@ struct VPlanTransforms {
       bool RequiresScalarEpilogue, VPValue *Step,
       std::optional<uint64_t> MaxRuntimeStep = std::nullopt);
 
+  /// Rebuild the header mask of a single-part tail-folded loop as an active
+  /// lane mask over the lanes left, counted in a byte, if \p TTI finds that
+  /// cheaper.
+  static void narrowHeaderMask(VPlan &Plan, ElementCount VF, unsigned UF,
+                               const TargetTransformInfo &TTI,
+                               TargetTransformInfo::TargetCostKind CostKind);
+
   /// Add explicit Unpack recipes to extract scalars from vectors as needed.
   static void materializeUnpacks(VPlan &Plan);
 

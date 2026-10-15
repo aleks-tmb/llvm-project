@@ -345,3 +345,8 @@ defm : BoolField<"vplan-print-in-dot-format", "false",
 // normal vector operations.
 defm : BoolField<"use-partial-reductions-by-default", "false",
   "Use partial reduction intrinsics for all supported unordered reductions">;
+
+// Build a tail-folded loop's header mask as an active lane mask over the lanes
+// left in the iteration, counted in a byte, when that is cheaper.
+defm : BoolField<"narrow-header-mask", "true",
+  "Build a tail-folded loop's header mask over the lanes left to cover, counted in a byte, rather than over the canonical IV and the trip count in their own type">;
